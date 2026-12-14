@@ -1,10 +1,13 @@
 #include "CameraController.hpp"
 #include "TelemetryGenerator.hpp"
+#include "network/UdpGpsReceiver.h"
 #include "VideoItem.hpp"
 
+#include <QDebug>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QTimer>
 #include <QtQml>
 
 int main(int argc, char *argv[])
@@ -17,6 +20,13 @@ int main(int argc, char *argv[])
 
     CameraController cameraController;
     TelemetryGenerator telemetryGenerator;
+    UdpGpsReceiver gpsReceiver;
+    QObject::connect(&gpsReceiver, &UdpGpsReceiver::gpsMessageReceived,
+                     &telemetryGenerator, &TelemetryGenerator::updateGpsMessage);
+    QObject::connect(&gpsReceiver, &UdpGpsReceiver::warningOccurred,
+                     [](const QString &message) { qWarning().noquote() << message; });
+    QObject::connect(&gpsReceiver, &UdpGpsReceiver::errorOccurred,
+                     [](const QString &message) { qWarning().noquote() << message; });
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("cameraController", &cameraController);
     engine.rootContext()->setContextProperty("telemetryGenerator", &telemetryGenerator);
@@ -35,5 +45,6 @@ int main(int argc, char *argv[])
     }
 
     telemetryGenerator.start();
+    QTimer::singleShot(0, &gpsReceiver, [&gpsReceiver]() { gpsReceiver.startFromEnvironment(); });
     return app.exec();
 }

@@ -1,184 +1,134 @@
 #include "CameraController.hpp"
 
-#include <QImage>
-#include <opencv2/imgproc.hpp>
-
-namespace {
-QImage matToQImage(const cv::Mat &source)
-{
-    cv::Mat rgba;
-    cv::cvtColor(source, rgba, cv::COLOR_BGR2RGBA);
-    return QImage(rgba.data, rgba.cols, rgba.rows, static_cast<int>(rgba.step),
-                  QImage::Format_RGBA8888).copy();
-}
-}
+#include <QHostAddress>
+#include <QJsonObject>
+#include <QTimer>
+#include <QtGlobal>
 
 CameraController::CameraController(QObject *parent)
     : QObject(parent)
 {
-    connect(&timer_, &QTimer::timeout, this, &CameraController::captureFrame);
-    timer_.setTimerType(Qt::PreciseTimer);
+    connect(&receiver_, &UdpVideoReceiver::frameReceived, this,
+            [this](const QImage &image, quint32, quint64) { queueFrame(image); });
+    connect(&receiver_, &UdpVideoReceiver::errorOccurred, this, &CameraController::errorOccurred);
+    connect(&receiver_, &UdpVideoReceiver::warningOccurred, this, &CameraController::warningOccurred);
+    connect(&commandClient_, &UdpCommandClient::commandPending, this,
+            [this](const QString &id, const QString &name) {
+                emit commandStatusChanged(QStringLiteral("Pending: %1 (%2)").arg(name, id),
+                                          QStringLiteral("pending"));
+            });
+    connect(&commandClient_, &UdpCommandClient::commandFinished, this,
+            [this](const QString &, const QString &name, const QString &status,
+                   const QString &message, const QJsonObject &parameters) {
+                emit commandResult(name, status, message);
+                const QString label = status == QStringLiteral("success")
+                    ? QStringLiteral("Succeeded")
+                    : status == QStringLiteral("timeout") ? QStringLiteral("Timed out")
+                                                            : QStringLiteral("Failed");
+                emit commandStatusChanged(QStringLiteral("%1: %2 — %3").arg(label, name, message), status);
+                if (status == QStringLiteral("success") && name == QStringLiteral("camera.set_resolution")) {
+                    emit resolutionChanged(parameters.value(QStringLiteral("width")).toInt(),
+                                           parameters.value(QStringLiteral("height")).toInt());
+                } else if (status != QStringLiteral("success")) {
+                    emit warningOccurred(QStringLiteral("%1: %2").arg(label, message));
+                }
+            });
+    connect(&commandClient_, &UdpCommandClient::networkError,
+            this, &CameraController::errorOccurred);
+
+    bool portOk = false;
+    const QByteArray configuredPort = qgetenv("CAMERATELEMETRY_VIDEO_PORT");
+    const uint parsedPort = configuredPort.isEmpty() ? 5004U : configuredPort.toUInt(&portOk);
+    if (!configuredPort.isEmpty() && (!portOk || parsedPort == 0 || parsedPort > 65535U)) {
+        emit errorOccurred(QStringLiteral("CAMERATELEMETRY_VIDEO_PORT must be between 1 and 65535."));
+        return;
+    }
+
+    QHostAddress senderFilter;
+    const QString configuredSender = QString::fromLocal8Bit(qgetenv("CAMERATELEMETRY_VIDEO_SENDER_IPV4")).trimmed();
+    if (!configuredSender.isEmpty()) {
+        if (!senderFilter.setAddress(configuredSender)
+            || senderFilter.protocol() != QAbstractSocket::IPv4Protocol) {
+            emit errorOccurred(QStringLiteral("CAMERATELEMETRY_VIDEO_SENDER_IPV4 must be an IPv4 address literal."));
+            return;
+        }
+    }
+    QTimer::singleShot(0, this, [this, parsedPort, senderFilter]() {
+        if (receiver_.start(static_cast<quint16>(parsedPort), senderFilter))
+            emit stateChanged(QStringLiteral("Waiting for video"));
+    });
 }
 
-CameraController::~CameraController()
-{
-    timer_.stop();
-    capture_.release();
-}
-
-void CameraController::setPlayingState(bool playing)
-{
-    playing_ = playing;
-    emit stateChanged(playing_ ? "Playing" : "Paused");
-}
+CameraController::~CameraController() = default;
 
 bool CameraController::play()
 {
-    if (!capture_.isOpened()) {
-        capture_.open(0);
-    }
-    if (!capture_.isOpened()) {
-        emit errorOccurred("Unable to access the camera. Check that it is connected and not in use.");
-        setPlayingState(false);
-        return false;
-    }
+    return !sendRemoteCommand(QStringLiteral("camera.start_stream")).isEmpty();
+}
 
-    applyResolution(width_, height_);
-    redoHistory_.clear();
-    timer_.start(33);
-    setPlayingState(true);
-    return true;
+void CameraController::stop()
+{
+    sendRemoteCommand(QStringLiteral("camera.stop_stream"));
 }
 
 void CameraController::pause()
 {
-    timer_.stop();
-    setPlayingState(false);
+    sendRemoteCommand(QStringLiteral("camera.pause_stream"));
 }
 
 void CameraController::resume()
 {
-    if (!capture_.isOpened()) {
-        if (!play()) {
-            return;
-        }
-    } else {
-        timer_.start(33);
-        setPlayingState(true);
-    }
+    sendRemoteCommand(QStringLiteral("camera.resume_stream"));
 }
 
-void CameraController::captureFrame()
+void CameraController::forward()
 {
-    cv::Mat frame;
-    if (!capture_.read(frame) || frame.empty()) {
-        timer_.stop();
-        setPlayingState(false);
-        emit errorOccurred("The camera stopped delivering frames.");
-        return;
-    }
-
-    if (frame.cols != width_ || frame.rows != height_) {
-        width_ = frame.cols;
-        height_ = frame.rows;
-        emit warningOccurred(QString("Camera is delivering %1 x %2 frames.")
-                                .arg(width_).arg(height_));
-        emit resolutionChanged(width_, height_);
-    }
-
-    lastFrame_ = frame.clone();
-    history_.append(lastFrame_);
-    if (history_.size() > 300) {
-        history_.removeFirst();
-    }
-    redoHistory_.clear();
-    emit frameReady(matToQImage(frame));
+    sendRemoteCommand(QStringLiteral("camera.forward"));
 }
 
-void CameraController::forward(int frameCount)
+void CameraController::rewind()
 {
-    int framesAdvanced = 0;
-    while (framesAdvanced < frameCount && !redoHistory_.isEmpty()) {
-        lastFrame_ = redoHistory_.takeFirst().clone();
-        history_.append(lastFrame_);
-        if (history_.size() > 300) {
-            history_.removeFirst();
-        }
-        ++framesAdvanced;
-    }
-
-    if (framesAdvanced < frameCount && !capture_.isOpened()) {
-        emit errorOccurred("Start playback before using Forward.");
-    } else {
-        for (int i = framesAdvanced; i < frameCount; ++i) {
-            cv::Mat frame;
-            if (capture_.read(frame) && !frame.empty()) {
-                lastFrame_ = frame.clone();
-                history_.append(lastFrame_);
-                if (history_.size() > 300) {
-                    history_.removeFirst();
-                }
-            }
-        }
-    }
-    if (!lastFrame_.empty()) emit frameReady(matToQImage(lastFrame_));
+    sendRemoteCommand(QStringLiteral("camera.rewind"));
 }
 
-void CameraController::rewind(int frameCount)
+void CameraController::goLive()
 {
-    for (int i = 0; i < frameCount && history_.size() > 1; ++i) {
-        redoHistory_.prepend(history_.takeLast());
-    }
-    if (!history_.isEmpty()) {
-        lastFrame_ = history_.last().clone();
-        emit frameReady(matToQImage(lastFrame_));
-    }
+    sendRemoteCommand(QStringLiteral("camera.go_live"));
 }
 
 bool CameraController::setResolution(int width, int height)
 {
-    if (width <= 0 || height <= 0) {
-        emit errorOccurred("Invalid camera resolution.");
+    const bool supported = (width == 640 && height == 480)
+        || (width == 1280 && height == 720) || (width == 1920 && height == 1080);
+    if (!supported) {
+        emit errorOccurred(QStringLiteral("Unsupported resolution. Choose 640 x 480, 1280 x 720, or 1920 x 1080."));
         return false;
     }
-    if (!capture_.isOpened()) {
-        width_ = width;
-        height_ = height;
-        emit resolutionChanged(width_, height_);
-        return true;
-    }
-
-    const bool wasPlaying = timer_.isActive();
-    timer_.stop();
-    capture_.release();
-    if (!capture_.open(0)) {
-        setPlayingState(false);
-        emit errorOccurred("Unable to reopen the camera to change resolution.");
-        return false;
-    }
-
-    applyResolution(width, height);
-    if (wasPlaying) {
-        timer_.start(33);
-        setPlayingState(true);
-    }
-    return true;
+    return !sendRemoteCommand(QStringLiteral("camera.set_resolution"),
+                              {{QStringLiteral("width"), width},
+                               {QStringLiteral("height"), height}}).isEmpty();
 }
 
-void CameraController::applyResolution(int requestedWidth, int requestedHeight)
+QString CameraController::sendRemoteCommand(const QString &commandName,
+                                            const QJsonObject &parameters)
 {
-    capture_.set(cv::CAP_PROP_FRAME_WIDTH, requestedWidth);
-    capture_.set(cv::CAP_PROP_FRAME_HEIGHT, requestedHeight);
+    return commandClient_.sendCommand(commandName, parameters);
+}
 
-    const double negotiatedWidth = capture_.get(cv::CAP_PROP_FRAME_WIDTH);
-    const double negotiatedHeight = capture_.get(cv::CAP_PROP_FRAME_HEIGHT);
-    width_ = negotiatedWidth > 0 ? static_cast<int>(negotiatedWidth) : requestedWidth;
-    height_ = negotiatedHeight > 0 ? static_cast<int>(negotiatedHeight) : requestedHeight;
+void CameraController::queueFrame(const QImage &frame)
+{
+    pendingFrame_ = frame;
+    if (frameDeliveryQueued_) return;
+    frameDeliveryQueued_ = true;
+    QTimer::singleShot(0, this, &CameraController::deliverNewestFrame);
+}
 
-    if (width_ != requestedWidth || height_ != requestedHeight) {
-        emit warningOccurred(QString("Requested resolution %1 x %2 is unavailable; using %3 x %4.")
-                                 .arg(requestedWidth).arg(requestedHeight)
-                                 .arg(width_).arg(height_));
+void CameraController::deliverNewestFrame()
+{
+    frameDeliveryQueued_ = false;
+    if (!pendingFrame_.isNull()) emit frameReady(pendingFrame_);
+    pendingFrame_ = QImage();
+    if (receiver_.isListening()) {
+        emit stateChanged(QStringLiteral("Receiving"));
     }
-    emit resolutionChanged(width_, height_);
 }

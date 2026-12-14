@@ -1,57 +1,65 @@
 #include "TelemetryGenerator.hpp"
 
-#include <QRandomGenerator>
-#include <cmath>
+#include <QDateTime>
 
-TelemetryGenerator::TelemetryGenerator(QObject *parent)
-    : QObject(parent)
+TelemetryGenerator::TelemetryGenerator(QObject *parent, int staleTimeoutMs)
+    : QObject(parent), staleTimeoutMs_(qMax(1, staleTimeoutMs))
 {
-    connect(&timer_, &QTimer::timeout, this, &TelemetryGenerator::generate);
+    freshnessTimer_.setSingleShot(true);
+    connect(&freshnessTimer_, &QTimer::timeout, this, &TelemetryGenerator::markStale);
 }
 
-double TelemetryGenerator::temperature() const
+QString TelemetryGenerator::gpsStatus() const
 {
-    return temperature_;
-}
-
-int TelemetryGenerator::speed() const
-{
-    return speed_;
-}
-
-double TelemetryGenerator::latitude() const
-{
-    return latitude_;
-}
-
-double TelemetryGenerator::longitude() const
-{
-    return longitude_;
-}
-
-int TelemetryGenerator::motorRpm() const
-{
-    return motorRpm_;
+    if (!hasReceivedMessage_) return QStringLiteral("No GPS data");
+    if (stale_) return QStringLiteral("Stale GPS data");
+    if (!coordinatesAvailable_ || (fixQualityAvailable_ && fixQuality_ == 0))
+        return QStringLiteral("No GPS fix");
+    if (!fixQualityAvailable_) return QStringLiteral("GPS fix status unknown");
+    return QStringLiteral("GPS fix");
 }
 
 QString TelemetryGenerator::lastUpdate() const
 {
-    return lastUpdate_.toString("hh:mm:ss");
+    const QDateTime parsed = QDateTime::fromString(timestamp_, Qt::ISODateWithMs);
+    return parsed.isValid() ? parsed.toLocalTime().toString(QStringLiteral("hh:mm:ss"))
+                            : QStringLiteral("--");
 }
 
 void TelemetryGenerator::start()
 {
-    generate();
-    timer_.start(2000);
+    freshnessTimer_.stop();
+    hasReceivedMessage_ = false;
+    stale_ = false;
+    emit telemetryUpdated();
 }
 
-void TelemetryGenerator::generate()
+void TelemetryGenerator::updateGpsMessage(const GpsTelemetryMessage &message)
 {
-    temperature_ = 20.0 + QRandomGenerator::global()->generateDouble() * 60.0;
-    speed_ = QRandomGenerator::global()->bounded(121);
-    latitude_ += (QRandomGenerator::global()->generateDouble() - 0.5) * 0.001;
-    longitude_ += (QRandomGenerator::global()->generateDouble() - 0.5) * 0.001;
-    motorRpm_ = QRandomGenerator::global()->bounded(6001);
-    lastUpdate_ = QDateTime::currentDateTime();
+    coordinatesAvailable_ = message.latitude.has_value() && message.longitude.has_value();
+    if (coordinatesAvailable_) {
+        latitude_ = *message.latitude;
+        longitude_ = *message.longitude;
+    }
+    altitudeAvailable_ = message.altitude.has_value();
+    if (altitudeAvailable_) altitude_ = *message.altitude;
+    fixQualityAvailable_ = message.fixQuality.has_value();
+    if (fixQualityAvailable_) fixQuality_ = *message.fixQuality;
+    satelliteCountAvailable_ = message.satelliteCount.has_value();
+    if (satelliteCountAvailable_) satelliteCount_ = *message.satelliteCount;
+
+    timestamp_ = message.timestamp;
+    sequence_ = message.sequence;
+    dataSource_ = message.dataSource;
+    hasReceivedMessage_ = true;
+    stale_ = false;
+    freshnessTimer_.start(staleTimeoutMs_);
+    emit telemetryUpdated();
+}
+
+void TelemetryGenerator::markStale()
+{
+    if (!hasReceivedMessage_ || stale_) return;
+    stale_ = true;
     emit telemetryUpdated();
 }

@@ -131,5 +131,10 @@ Item {
             warningPopup.open()
             warningTimer.restart()
         }
+
+        function onCommandStatusChanged(message, status) {
+            root.bannerText = message
+            root.bannerType = (status === "failure" || status === "timeout") ? "warning" : "info"
+        }
     }
 }

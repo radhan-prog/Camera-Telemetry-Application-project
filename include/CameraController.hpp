@@ -1,11 +1,9 @@
 #pragma once
 
 #include <QImage>
-#include <QList>
 #include <QObject>
-#include <QTimer>
-#include <opencv2/core.hpp>
-#include <opencv2/videoio.hpp>
+#include "network/UdpCommandClient.h"
+#include "network/UdpVideoReceiver.h"
 
 class CameraController : public QObject
 {
@@ -17,10 +15,12 @@ public:
 
 public slots:
     bool play();
+    void stop();
     void pause();
     void resume();
-    void forward(int frameCount = 5);
-    void rewind(int frameCount = 5);
+    void forward();
+    void rewind();
+    void goLive();
     bool setResolution(int width, int height);
 
 signals:
@@ -29,20 +29,16 @@ signals:
     void warningOccurred(const QString &message);
     void resolutionChanged(int width, int height);
     void stateChanged(const QString &state);
-
-private slots:
-    void captureFrame();
+    void commandStatusChanged(const QString &message, const QString &status);
+    void commandResult(const QString &commandName, const QString &status, const QString &message);
 
 private:
-    cv::VideoCapture capture_;
-    QTimer timer_;
-    cv::Mat lastFrame_;
-    QList<cv::Mat> history_;
-    QList<cv::Mat> redoHistory_;
-    int width_ = 1280;
-    int height_ = 720;
-    bool playing_ = false;
+    UdpVideoReceiver receiver_;
+    UdpCommandClient commandClient_;
+    QImage pendingFrame_;
+    bool frameDeliveryQueued_ = false;
 
-    void setPlayingState(bool playing);
-    void applyResolution(int requestedWidth, int requestedHeight);
+    void queueFrame(const QImage &frame);
+    void deliverNewestFrame();
+    QString sendRemoteCommand(const QString &commandName, const QJsonObject &parameters = {});
 };

@@ -21,7 +21,7 @@ Item {
             spacing: 8
 
             Repeater {
-                model: ["Play", "Pause", "Resume", "Rewind", "Forward"]
+                model: ["Play", "Stop", "Pause", "Resume", "Rewind", "Forward", "Go Live"]
 
                 Button {
                     id: controlButton
@@ -31,10 +31,12 @@ Item {
                     onClicked: {
                         switch (modelData) {
                         case "Play": root.cameraController.play(); break
+                        case "Stop": root.cameraController.stop(); break
                         case "Pause": root.cameraController.pause(); break
                         case "Resume": root.cameraController.resume(); break
-                        case "Rewind": root.cameraController.rewind(5); break
-                        case "Forward": root.cameraController.forward(5); break
+                        case "Rewind": root.cameraController.rewind(); break
+                        case "Forward": root.cameraController.forward(); break
+                        case "Go Live": root.cameraController.goLive(); break
                         }
                     }
 
@@ -114,6 +116,13 @@ Item {
             const index = resolutionCombo.find(root.currentResolution)
             if (index >= 0 && index !== resolutionCombo.currentIndex) {
                 resolutionCombo.currentIndex = index
+            }
+        }
+
+        function onCommandResult(commandName, status, message) {
+            if (commandName === "camera.set_resolution" && status !== "success") {
+                const acceptedIndex = resolutionCombo.find(root.currentResolution)
+                if (acceptedIndex >= 0) resolutionCombo.currentIndex = acceptedIndex
             }
         }
     }
